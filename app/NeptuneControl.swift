@@ -540,6 +540,8 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
     var switches: [(Prefix, EnvSwitch, NSButton)] = []
     let gamesStack = NSStackView(), installStack = NSStackView()
     let gamesNote = NSTextField(wrappingLabelWithString: "")
+    let changed = NSTextField(wrappingLabelWithString: "")   // what the last switch did
+    var wasRunning: Bool?
 
     init(overlay: Overlay) {
         self.overlay = overlay
@@ -556,6 +558,11 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
         tabs.delegate = self
         window.contentView = tabs
         refresh()
+        // A game can start or quit while this window is open: keep the switches' enabled state current.
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self, self.window.isVisible else { return }
+            if gameRunning() != self.wasRunning { self.refreshGames() }
+        }
     }
 
     // A tab's column, held at the top of the tab.
@@ -641,6 +648,11 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
         gamesNote.font = .systemFont(ofSize: 11)
         gamesNote.textColor = .secondaryLabelColor
         gamesNote.preferredMaxLayoutWidth = 460
+        changed.font = .systemFont(ofSize: 12, weight: .medium)
+        changed.textColor = .systemGreen
+        changed.preferredMaxLayoutWidth = 460
+        changed.isHidden = true
+        root.addArrangedSubview(changed)
         root.addArrangedSubview(gamesNote)
         return root
     }
@@ -717,6 +729,7 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
         gamesStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         switches = []
         let running = gameRunning()
+        wasRunning = running
         for p in Prefix.all() {
             let name = NSTextField(labelWithString: p.name)
             name.font = .systemFont(ofSize: 13, weight: .medium)
@@ -809,8 +822,18 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
     }
     @objc func switchChanged(_ b: NSButton) {
         guard let (p, sw, _) = switches.first(where: { $0.2 === b }) else { return }
-        if gameRunning() { refresh(); return }
-        do { try Registry.set(p, sw, on: b.state == .on) } catch {
+        let on = b.state == .on
+        if gameRunning() {
+            alert("\(sw.title) was not changed", "A game is running. Quit it first: Wine rewrites the game's settings when it exits, which would undo the change.")
+            refresh()
+            return
+        }
+        do {
+            try Registry.set(p, sw, on: on)
+            changed.stringValue = "\(sw.title) is \(on ? "on" : "off") for \(p.name), from its next start." +
+                (sw.key == "profiler" && on ? " Play a few minutes, quit, and the summary appears here." : "")
+            changed.isHidden = false
+        } catch {
             alert("\(sw.title) was not changed", "\(error)")
         }
         refresh()
