@@ -79,3 +79,7 @@ With HellForge and every Obelisk game closed:
 - One temporal upscaler (DLSS super sampling); no frame generation or ray reconstruction.
 - Tested on one Mac (Apple M4) with Voile v26.3.0-26 and D3DMetal 4.0b2.
 - No affiliation with NVIDIA, Apple, Arrowhead, Sony, Zagrios or the HellForge team.
+
+## License
+
+MIT, see [LICENSE](LICENSE). It covers this repository only; the Neptune branch keeps Neptune's own licenses.
