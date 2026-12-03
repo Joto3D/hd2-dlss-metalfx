@@ -8,7 +8,7 @@
 # installed: ./voile-dev.sh copies the result into Voile/current when asked.
 set -euo pipefail
 ROOT="${0:A:h}"
-NEPTUNE="$ROOT/vendor/neptune-src"
+NEPTUNE="${NEPTUNE_SRC:-$ROOT/vendor/neptune-src}"   # NEPTUNE_SRC: another checkout, e.g. a clean one for a release
 B="$NEPTUNE/build/x86_64"
 PFX="$B/prefix"
 DL="$NEPTUNE/build/dl"
