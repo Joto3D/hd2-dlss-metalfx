@@ -1,0 +1,16 @@
+# Built files, keys and local state never belong here.
+ngx/out/
+vendor/
+.venv/
+build/
+*.dll
+*.exe
+*.res
+*.log
+*.pem
+*.key
+*.crt
+*.reg
+*.bak
+__pycache__/
+.DS_Store

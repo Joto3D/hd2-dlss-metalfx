@@ -1,0 +1,81 @@
+# HELLDIVERS 2: DLSS on a Mac, through MetalFX
+
+Experimental. HELLDIVERS 2's own DLSS option, upscaled by Apple's MetalFX, for the game running on Obelisk's Linux
+engine (Voile) — tested with [HellForge](https://github.com/Joto3D/HellForge/tree/macos-port)'s offline copy of the
+game. The game is not changed: it loads a stand-in NVIDIA NGX core, which forwards DLSS to D3DMetal's own NGX
+implementation in Neptune's render server.
+
+```text
+game ─ NGX SDK ─▶ nvngx.dll (ngx/nvngx.c, signed by you)
+                    │ NptNgx export of Neptune's d3d12.dll
+                    ▼
+                  Neptune render server (x86_64) ─▶ D3DMetal NVSDK_NGX_D3D12_* ─▶ MetalFX
+```
+
+How it works and why: [docs/dlss-metalfx-bridge.md](docs/dlss-metalfx-bridge.md).
+
+## What is where
+
+| Part | Where |
+|---|---|
+| Neptune changes: the `NptNgx` export, the render server's NGX handler, a per-game GPU identity switch | [Joto3D/neptune, branch `ngx-metalfx-bridge`](https://github.com/Joto3D/neptune/tree/ngx-metalfx-bridge) |
+| The NGX core the game loads | `ngx/nvngx.c` |
+| An NvAPI stand-in the game initialises before NGX | `ngx/nvapi64.c` |
+| Self-tests of D3DMetal's NGX on a Mac, no game needed | `ngx/host-selftest*.{c,sh}` |
+| DXGI identity check, run inside the engine | `ngx/dxgi-id.c` |
+| x86_64 render server build | `build-render-server-x86_64.sh` |
+| Swapping builds into Obelisk's runtime | `voile-dev.sh` |
+
+No binaries, signing keys or certificates are in this repository.
+
+## Layout
+
+The scripts expect this tree:
+
+```text
+<this repository>/
+  vendor/neptune-src/      git clone -b ngx-metalfx-bridge https://github.com/Joto3D/neptune
+  vendor/voile-lkd-src/    git clone -b offline-net-policy https://github.com/Joto3D/voile-lkd   (HellForge needs it)
+  vendor/toolchains/llvm-mingw-20260922-ucrt-macos-universal/   llvm-mingw for the Windows DLLs
+```
+
+Python with Mako and PyYAML (`.venv/`), meson, ninja, Xcode's command line tools and Rosetta 2.
+
+## Build
+
+```bash
+(cd vendor/neptune-src && LLVM_MINGW=../toolchains/llvm-mingw-20260922-ucrt-macos-universal scripts/build-client.sh)
+./build-render-server-x86_64.sh       # vendor/neptune-src/build/x86_64/prefix
+./ngx/build.sh                        # ngx/out/nvngx.dll, nvapi64.dll
+./ngx/host-selftest-eval.sh           # D3DMetal's NGX upscales a test frame; expect 100% non-zero output
+```
+
+## Sign the core
+
+HELLDIVERS 2's NGX SDK loads only a signed NGX core. Make your own certificate authority and trust it in the one Wine
+prefix that should load the core — never in macOS's keychain:
+
+1. `openssl` a root (CA:true) and a code-signing leaf (extendedKeyUsage codeSigning); keep both keys private.
+2. `osslsigncode sign -certs <leaf+root.pem> -key <leaf.key> -h sha256 -in ngx/out/nvngx.dll -out nvngx-signed.dll`
+3. Add the root to the prefix's `HKLM\Software\Microsoft\SystemCertificates\Root\Certificates\<SHA-1>` with `reg.exe`
+   inside that prefix (`Blob` = crypt32's serialized element: property 0x20, 1, DER length, DER).
+
+## Install for HellForge (offline)
+
+With HellForge and every Obelisk game closed:
+
+1. `./voile-dev.sh on --engine --render-server` (applies to every game Obelisk runs on its Linux engine; `off` undoes).
+2. In HellForge's prefix: the signed core as `system32\nvngx.dll` and `_nvngx.dll`, `ngx/out/nvapi64.dll` as
+   `system32\nvapi64.dll`, and `HKLM\Software\NVIDIA Corporation\Global\NGXCore` `FullPath` = `C:\Windows\System32`.
+3. An NVIDIA identity for that prefix only: `NPT_ADAPTER_VENDOR_ID=0x10DE`, `NPT_ADAPTER_DEVICE_ID=0x2786` in its
+   `HKCU\Environment`. HELLDIVERS 2 starts DLSS only on an NVIDIA adapter.
+4. Play and select DLSS. The first start may stay black while MetalFX builds its pipelines; the world appearing (not
+   a grey or black 3D view) is the test.
+
+## Limits
+
+- Not for online play: the stand-in core and the identity are not made for Easy Anti-Cheat, and using them there can
+  get an account kicked or banned. This repository ships no installer for that.
+- One temporal upscaler (DLSS super sampling); no frame generation or ray reconstruction.
+- Tested on one Mac (Apple M4) with Voile v26.3.0-26 and D3DMetal 4.0b2.
+- No affiliation with NVIDIA, Apple, Arrowhead, Sony, Zagrios or the HellForge team.
