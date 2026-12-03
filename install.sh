@@ -2,7 +2,8 @@
 # HellForge on macOS, with DLSS through MetalFX — one installer for everything published with it:
 #   Joto3D/voile-lkd (offline-mode engine), Joto3D/neptune (DLSS bridge), Joto3D/HellForge (macOS port), this repository.
 #
-#   ./install.sh            install: engine, Neptune and render server into Obelisk's runtime, then HellForge's setup
+#   ./install.sh            install: engine, Neptune and render server into Obelisk's runtime, Neptune Control, then
+#                           HellForge's setup
 #   ./install.sh dlss       after HellForge's setup: DLSS in HellForge's prefix, signed with your own certificate
 #   ./install.sh uninstall  undoes both (HellForge itself and its game copy stay; see the README to remove them)
 #   ./install.sh status
@@ -15,12 +16,12 @@ VOILE_VERSION=v26.3.0-26
 typeset -A URL SHA
 URL[engine]=https://github.com/Joto3D/voile-lkd/releases/download/offline-engine-1/voile-lkd-offline-engine.zip
 SHA[engine]=9f489dc0b9e3ce4444b7b215b683923bd284e7837d78398b199ae6221037054c
-URL[neptune]=https://github.com/Joto3D/neptune/releases/download/ngx-bridge-1/neptune-ngx-bridge.zip
-SHA[neptune]=3d951a1caa485b23d4d9a87027a4a585b713a0727be506457240429cd3f9752c
+URL[neptune]=https://github.com/Joto3D/neptune/releases/download/ngx-framegen-1/neptune-ngx-framegen.zip
+SHA[neptune]=ef28fff1af4d5f5716b1330f272c15cd868cf52c6c0e08c63d45e316f823dcaf
 URL[hellforge]=https://github.com/Joto3D/HellForge/releases/download/macos-0.5.0-1/HellForge-macOS.zip
 SHA[hellforge]=2ef75ecc9e3edc1f8b2e4fbbfa5c08c9c8ad6a4dc1316ead961a8887e0ac2115
-URL[core]=https://github.com/Joto3D/hd2-dlss-metalfx/releases/download/v0.1.0/hd2-dlss-core.zip
-SHA[core]=087ac6d34da5be70d855d8960abc8756b24c779edcb04dfc87ef01e2e0a017c3
+URL[core]=https://github.com/Joto3D/hd2-dlss-metalfx/releases/download/v0.2.0/hd2-dlss-core.zip
+SHA[core]=4028a84ac3470f9951f2af72f77acda441336a63156f8ce91dd1ac0ce412220b
 
 HERE="${0:A:h}"
 SUPPORT="$HOME/Library/Application Support"
@@ -33,6 +34,7 @@ STATE="$HF/installer"
 CACHE="$HOME/Library/Caches/HellForge/installer"
 SIGNING="$HF/ngx-signing"
 DOCK_APP="$HOME/Applications/HellForge.app"
+CONTROL_APP="$HOME/Applications/Neptune Control.app"
 RUNTIME_FILES=(linux/engine/fexdarwin-run linux/windows/d3d11.dll linux/windows/dxgi.dll linux/windows/d3d12.dll
                linux/graphics/x86_64/bin/virgl_test_server linux/graphics/x86_64/libexec/virgl_render_server
                linux/graphics/x86_64/lib/libvirglrenderer.1.dylib)
@@ -100,7 +102,7 @@ runtime_install() {
   for f in bin/virgl_test_server libexec/virgl_render_server lib/libvirglrenderer.1.dylib; do
     cp "$neptune/neptune/graphics/x86_64/$f" "$CURRENT/linux/graphics/x86_64/$f"
   done
-  say "Runtime installed: offline-mode engine, Neptune with the DLSS bridge, render server (every Obelisk Linux-engine game uses this runtime; nothing changes for them unless they ask for it)"
+  say "Runtime installed: offline-mode engine, Neptune with the DLSS bridge and frame generation, render server (every Obelisk Linux-engine game uses this runtime; nothing changes for them unless they ask for it)"
 }
 
 runtime_uninstall() {
@@ -110,6 +112,22 @@ runtime_uninstall() {
     local f; for f in $RUNTIME_FILES; do cp -p "$STATE/runtime-backup/$f" "$CURRENT/$f"; done
     rm -rf "$STATE/runtime-backup"; say "Restored Voile/current's previous files"
   fi
+}
+
+# ---- Neptune Control -------------------------------------------------------------------------------------------------
+
+# The menu-bar app (frame-rate box, render scale, frame generation, stutter profiler, these install steps), built here
+# from app/ with swiftc. Inside the app this script has no app/ next to it, and leaves the app alone.
+control_install() {
+  [[ -x "$HERE/app/build.sh" ]] || return 0
+  command -v swiftc >/dev/null || { say "Skipping Neptune Control: swiftc is needed (xcode-select --install)"; return 0; }
+  local fresh=0; [[ -e "$CONTROL_APP" ]] || fresh=1
+  pkill -x "Neptune Control" 2>/dev/null || true
+  say "Building Neptune Control into ~/Applications"
+  "$HERE/app/build.sh" "$HOME/Applications" >/dev/null || die "Neptune Control did not build."
+  [[ $fresh == 1 ]] && touch "$STATE/control-made"
+  open "$CONTROL_APP"
+  say "Neptune Control is in the menu bar (FPS): frame-rate box, render scale, frame generation, stutter profiler"
 }
 
 # ---- HellForge -------------------------------------------------------------------------------------------------------
@@ -254,22 +272,26 @@ status() {
   print "Voile runtime:      $(/bin/ls -d "$VOILE"/v* 2>/dev/null | sort -V | tail -1 | xargs -I{} basename {}) (builds are for $VOILE_VERSION)"
   if [[ -d "$CURRENT" ]]; then
     grep -aq FEXDARWIN_NET_POLICY "$CURRENT/linux/engine/fexdarwin-run" && f=1
-    print "Voile/current:      present, offline-mode engine $([[ $f == 1 ]] && echo yes || echo no), DLSS bridge $(grep -aq NptNgx "$CURRENT/linux/windows/d3d12.dll" && echo yes || echo no)"
+    print "Voile/current:      present, offline-mode engine $([[ $f == 1 ]] && echo yes || echo no), DLSS bridge $(grep -aq NptNgx "$CURRENT/linux/windows/d3d12.dll" && echo yes || echo no), frame generation $(grep -aq NptFrameGen "$CURRENT/linux/windows/d3d12.dll" && echo yes || echo no)"
   else
     print "Voile/current:      absent (Obelisk runs its release)"
   fi
   print "HellForge:          ${root:-not installed}"
   print "DLSS in HellForge:  $([[ -f "$STATE/dlss-done" ]] && echo installed || echo "not installed")"
   print "Dock app:           $([[ -e "$DOCK_APP" ]] && echo "$DOCK_APP" || echo none)"
+  print "Neptune Control:    $([[ -e "$CONTROL_APP" ]] && echo "$CONTROL_APP" || echo none)"
 }
 
 # ---- main ------------------------------------------------------------------------------------------------------------
 
 case "${1:-install}" in
-  install)   checks; not_running; mkdir -p "$STATE"; runtime_install; hellforge_install; dock_app ;;
+  install)   checks; not_running; mkdir -p "$STATE"; runtime_install; control_install; hellforge_install; dock_app ;;
   dlss)      checks; not_running; mkdir -p "$STATE"; dlss_install ;;
   uninstall) not_running; dlss_uninstall; runtime_uninstall
              if [[ -f "$STATE/dock-made" ]]; then rm -rf "$DOCK_APP" "$STATE/dock-made"; fi
+             if [[ -f "$STATE/control-made" ]]; then
+               pkill -x "Neptune Control" 2>/dev/null || true; rm -rf "$CONTROL_APP" "$STATE/control-made"
+             fi
              rmdir "$STATE" 2>/dev/null || true
              say "Done. HellForge and its game copy stay: remove $PREFIX_ROOT and ~/Applications/HellForge Setup to delete them." ;;
   status)    status ;;

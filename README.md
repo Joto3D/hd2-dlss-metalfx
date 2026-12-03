@@ -1,9 +1,10 @@
-# HELLDIVERS 2: DLSS on a Mac, through MetalFX
+# HELLDIVERS 2: DLSS and frame generation on a Mac, through MetalFX
 
 Experimental. HELLDIVERS 2's own DLSS option, upscaled by Apple's MetalFX, for the game running on Obelisk's Linux
 engine (Voile) — tested with [HellForge](https://github.com/Joto3D/HellForge/tree/macos-port)'s offline copy of the
 game. The game is not changed: it loads a stand-in NVIDIA NGX core, which forwards DLSS to D3DMetal's own NGX
-implementation in Neptune's render server.
+implementation in Neptune's render server. Optional frame generation, a render-scale slider and a frame-rate box come
+with **Neptune Control**, a menu-bar app.
 
 ```text
 game ─ NGX SDK ─▶ nvngx.dll (ngx/nvngx.c, signed by you)
@@ -30,7 +31,8 @@ That downloads the prebuilt releases, checks their SHA-256, and:
    bridge and the x86_64 render server ([neptune](https://github.com/Joto3D/neptune/releases)) into Obelisk's
    development runtime, `Voile/current`. Every Obelisk Linux-engine game uses that runtime; the files it replaces are
    backed up.
-2. Opens HellForge's setup ([HellForge for macOS](https://github.com/Joto3D/HellForge/releases)). Install, let it
+2. Builds **Neptune Control** into `~/Applications` (it needs `swiftc`, from Xcode's command line tools) and opens it.
+3. Opens HellForge's setup ([HellForge for macOS](https://github.com/Joto3D/HellForge/releases)). Install, let it
    download the supported game build (about 24 GB), confirm Steam ownership with the QR code, then quit HellForge.
 
 Then, with HellForge closed:
@@ -45,6 +47,8 @@ installs the core in HellForge's prefix only, and adds `~/Applications/HellForge
 press PLAY, and choose DLSS in the game's graphics options. The first DLSS start may stay black for a while as MetalFX
 builds its pipelines.
 
+Everything after that is also in Neptune Control's **Install** tab, which runs these commands in Terminal.
+
 | Command | Does |
 |---|---|
 | `./install.sh status` | Shows what is installed |
@@ -52,11 +56,34 @@ builds its pipelines.
 
 Close every Obelisk game and HellForge before installing or uninstalling: the installer refuses otherwise.
 
+## Neptune Control
+
+A menu-bar app (it shows "FPS" there). **Neptune Control…** opens three tabs:
+
+- **Box**: a frame-rate box over the game, even in full screen. It shows frames shown and rendered, frame time, 1% low,
+  frame generation, DLSS's render and output size, and a one-minute graph. Size, opacity, lines, drag it or snap it to
+  a corner. It shows while a game runs with frame generation or `NPT_FPS_STATS=1`.
+- **Performance**:
+  - *Render scale*: DLSS's render size as a share of the output, 33–100%. Lower is more FPS and a softer picture. The
+    game picks it up when it next chooses its DLSS mode (change DLSS quality once, or restart).
+  - *Frame generation*, per game: D3DMetal's frame generator (MetalFX frame interpolation) adds one frame between each
+    pair of rendered ones, from DLSS's depth and motion vectors. Shown FPS roughly doubles, with about one frame of extra
+    latency. D3DMetal makes one generated frame per rendered frame; there is no 3x or 4x.
+  - *Stutter profiler*, per game: Neptune logs every frame over 40 ms with where the time went; the tab sums it up after
+    a session. Leave it off otherwise.
+
+  These switches change the game's `user.reg` (backed up first) and only while no game runs; they apply from the next
+  start.
+- **Install**: what is installed, and `install.sh`'s steps.
+
+Build it yourself with `./app/build.sh`. It needs [Neptune's `ngx-framegen-1`](https://github.com/Joto3D/neptune/releases)
+or newer in `Voile/current` for frame generation and the frame-rate box, and the v0.2.0 core for render scale.
+
 ## What is where
 
 | Part | Where |
 |---|---|
-| Neptune changes: the `NptNgx` export, the render server's NGX handler, a per-game GPU identity switch | [Joto3D/neptune, branch `ngx-metalfx-bridge`](https://github.com/Joto3D/neptune/tree/ngx-metalfx-bridge) |
+| Neptune changes: the `NptNgx` export, the render server's NGX handler, a per-game GPU identity switch, frame generation and frame-rate stats | [Joto3D/neptune, branch `ngx-metalfx-bridge`](https://github.com/Joto3D/neptune/tree/ngx-metalfx-bridge) |
 | The NGX core the game loads | `ngx/nvngx.c` |
 | An NvAPI stand-in the game initialises before NGX | `ngx/nvapi64.c` |
 | Self-tests of D3DMetal's NGX on a Mac, no game needed | `ngx/host-selftest*.{c,sh}` |
@@ -64,8 +91,10 @@ Close every Obelisk game and HellForge before installing or uninstalling: the in
 | x86_64 render server build | `build-render-server-x86_64.sh` |
 | Swapping builds into Obelisk's runtime | `voile-dev.sh` |
 | The installer, and its registry step | `install.sh`, `ngx/prefix_reg.py` |
+| Neptune Control | `app/NeptuneControl.swift`, `app/build.sh` |
 
-No binaries, signing keys or certificates are in this repository; the releases hold the unsigned core.
+No binaries, signing keys or certificates are in this repository; the releases hold the unsigned core and a prebuilt
+Neptune Control (signed ad hoc).
 
 ## Layout
 
@@ -122,7 +151,7 @@ With HellForge and every Obelisk game closed:
 
 - Not for online play: the stand-in core and the identity are not made for Easy Anti-Cheat, and using them there can
   get an account kicked or banned. The installer sets up HellForge's offline prefix only.
-- One temporal upscaler (DLSS super sampling); no frame generation or ray reconstruction.
+- DLSS super sampling and 2x frame generation only; no ray reconstruction, no 3x or 4x frame generation.
 - Tested on one Mac (Apple M4) with Voile v26.3.0-26 and D3DMetal 4.0b2.
 - No affiliation with NVIDIA, Apple, Arrowhead, Sony, Zagrios or the HellForge team.
 
