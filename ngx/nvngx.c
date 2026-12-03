@@ -85,14 +85,41 @@ static uint64_t read_bits(struct param *p, const char *k, uint64_t fallback)
 static void put(struct param *p, int slot, const char *k, uint64_t bits);
 static uint64_t f2b(float f);
 
+/* A render scale the player picked in the Neptune FPS overlay: render_scale=<0.25..1> in
+ * %USERPROFILE%\neptune-settings.txt, read whenever the game asks for its render size. 0 when unset. */
+static double render_scale_setting(void)
+{
+    char path[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("USERPROFILE", path, MAX_PATH - 24);
+    if (!n || n >= MAX_PATH - 24) return 0.0;
+    strcat(path, "\\neptune-settings.txt");
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0.0;
+    char text[512] = "";
+    DWORD got = 0;
+    ReadFile(f, text, sizeof text - 1, &got, NULL);
+    CloseHandle(f);
+    text[got] = 0;
+    const char *at = strstr(text, "render_scale=");
+    if (!at) return 0.0;
+    double v = 0.0, frac = 0.1;
+    const char *c = at + 13;
+    for (; *c >= '0' && *c <= '9'; c++) v = v * 10 + (*c - '0');
+    if (*c == '.') for (c++; *c >= '0' && *c <= '9'; c++, frac /= 10) v += (*c - '0') * frac;
+    return v >= 0.25 && v <= 1.0 ? v : 0.0;
+}
+
 /* Render size for the output size and quality mode, with DLSS's usual ratios (PerfQualityValue: 0 performance,
- * 1 balanced, 2 quality, 3 ultra performance, 4 ultra quality, 5 DLAA). */
+ * 1 balanced, 2 quality, 3 ultra performance, 4 ultra quality, 5 DLAA), or the overlay's render scale. */
 static NGXResult __cdecl optimal_settings(struct param *p)
 {
     static const double scale[6] = { 0.5, 0.58, 0.6667, 0.3333, 0.77, 1.0 };
     unsigned w = (unsigned)read_bits(p, "Width", 0), h = (unsigned)read_bits(p, "Height", 0);
     unsigned q = (unsigned)read_bits(p, "PerfQualityValue", 2);
     double f = scale[q < 6 ? q : 2];
+    double picked = render_scale_setting();
+    if (picked > 0.0) f = picked;
     unsigned ow = (unsigned)(w * f + 0.5), oh = (unsigned)(h * f + 0.5);
     put(p, 4, "OutWidth", ow);
     put(p, 4, "OutHeight", oh);
@@ -101,7 +128,8 @@ static NGXResult __cdecl optimal_settings(struct param *p)
     put(p, 4, "DLSS.Get.Dynamic.Max.Render.Height", oh);
     put(p, 4, "DLSS.Get.Dynamic.Min.Render.Width", ow);
     put(p, 4, "DLSS.Get.Dynamic.Min.Render.Height", oh);
-    probe_log("ngx: DLSSOptimalSettingsCallback %ux%u quality %u -> %ux%u", w, h, q, ow, oh);
+    probe_log("ngx: DLSSOptimalSettingsCallback %ux%u quality %u%s -> %ux%u", w, h, q,
+              picked > 0.0 ? " (overlay render scale)" : "", ow, oh);
     return NGX_OK;
 }
 
