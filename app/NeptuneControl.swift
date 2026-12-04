@@ -11,6 +11,7 @@
 //   - Install: what is installed, and HellForge's install.sh (bundled) in Terminal: install or update, DLSS, uninstall.
 //     LocalExtras.swift can add rows of its own there; the published one adds none.
 import AppKit
+import Carbon.HIToolbox
 import ServiceManagement
 
 // MARK: - Stats file
@@ -255,6 +256,184 @@ struct ExtraRow {
     let note: String
 }
 
+// MARK: - Glitch watch
+
+// For problems that come and go (lag, rubber-banding, a connection warning): while a game runs, ping the router and
+// the internet five times a second into ~/Library/Logs/Neptune Control; a hotkey marks "it happened now". When the
+// game quits, each mark gets a verdict from the 15 seconds before it: the Wi-Fi link, the internet connection, a
+// frame stall in the game's log (wsd's "frame held" lines), or nothing on this Mac (the host or the game's servers).
+final class GlitchWatch {
+    static let dir = home.appendingPathComponent("Library/Logs/Neptune Control", isDirectory: true)
+    static var reports: URL { dir.appendingPathComponent("glitch-reports.txt") }
+    var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "glitchWatch") }
+        set { UserDefaults.standard.set(newValue, forKey: "glitchWatch") }
+    }
+    private var pings: [(String, Process, URL)] = []
+    private var marks: [Date] = []
+    private(set) var lastReport = ""
+    var running: Bool { !pings.isEmpty }
+
+    init() { lastReport = (try? String(contentsOf: Self.reports, encoding: .utf8))
+                .map { $0.components(separatedBy: "\n\n").filter { !$0.isEmpty }.last ?? "" } ?? "" }
+
+    // Called every few seconds with whether a game runs.
+    func update(game: Bool) {
+        if game && enabled && pings.isEmpty { start() }
+        if (!game || !enabled) && !pings.isEmpty { stop() }
+    }
+
+    private func start() {
+        try? fm.createDirectory(at: Self.dir, withIntermediateDirectories: true)
+        prune()
+        let stamp = Self.stamp(Date())
+        var targets: [(String, String)] = [("internet", "1.1.1.1")]
+        if let gw = Self.gateway() { targets.insert(("router", gw), at: 0) }
+        for (name, host) in targets {
+            let url = Self.dir.appendingPathComponent("net-\(stamp)-\(name).log")
+            fm.createFile(atPath: url.path, contents: nil)
+            guard let out = try? FileHandle(forWritingTo: url) else { continue }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/sbin/ping")
+            p.arguments = ["--apple-time", "-i", "0.2", "-W", "1000", host]
+            p.standardOutput = out
+            p.standardError = out
+            if (try? p.run()) != nil { pings.append((name, p, url)) }
+        }
+    }
+
+    private func stop() {
+        for (_, p, _) in pings { p.terminate() }
+        let logs = pings.map { ($0.0, $0.2) }
+        pings = []
+        guard !marks.isEmpty else { return }
+        let text = Self.report(marks: marks, pings: logs, gameLog: Self.newestGameLog())
+        marks = []
+        lastReport = text
+        if let h = try? FileHandle(forWritingTo: Self.reports) {
+            h.seekToEndOfFile(); h.write(Data((text + "\n\n").utf8)); try? h.close()
+        } else {
+            try? Data((text + "\n\n").utf8).write(to: Self.reports)
+        }
+    }
+
+    // Returns what the user is told.
+    func mark() -> String {
+        guard running else { return enabled ? "No game is running" : "Glitch watch is off (Neptune Control → Glitches)" }
+        marks.append(Date())
+        return "Glitch marked: the report comes when the game quits"
+    }
+
+    // Keeps the newest 40 ping logs.
+    private func prune() {
+        let logs = ((try? fm.contentsOfDirectory(atPath: Self.dir.path)) ?? []).filter { $0.hasPrefix("net-") }.sorted()
+        for old in logs.dropLast(40) { try? fm.removeItem(at: Self.dir.appendingPathComponent(old)) }
+    }
+
+    static func stamp(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"; return f.string(from: d)
+    }
+
+    static func gateway() -> String? {
+        let p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/sbin/route")
+        p.arguments = ["-n", "get", "default"]
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        return out.split(separator: "\n").first { $0.contains("gateway:") }?
+            .split(separator: ":").last?.trimmingCharacters(in: .whitespaces)
+    }
+
+    static func newestGameLog() -> URL? {
+        Prefix.all().compactMap { $0.log }.filter { fm.fileExists(atPath: $0.path) }
+            .max { (mtime($0) ?? .distantPast) < (mtime($1) ?? .distantPast) }
+    }
+    static func mtime(_ u: URL) -> Date? { (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate }
+
+    // "HH:MM:SS.fff" at the start of a ping line, or after "shown at " in wsd's line: seconds into the day.
+    static func seconds(_ t: Substring) -> Double? {
+        let parts = t.split(separator: ":")
+        guard parts.count == 3, let h = Double(parts[0]), let m = Double(parts[1]),
+              let sec = Double(parts[2].prefix { $0.isNumber || $0 == "." }) else { return nil }
+        return h * 3600 + m * 60 + sec
+    }
+
+    struct Window { var worst = 0.0, lost = 0, samples = 0 }
+
+    static func pingWindow(_ url: URL, from a: Double, to b: Double) -> Window {
+        var w = Window()
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return w }
+        for line in text.split(separator: "\n") {
+            guard let space = line.firstIndex(of: " "), let t = seconds(line[..<space]), t >= a, t <= b else { continue }
+            if line.contains("Request timeout") { w.lost += 1; w.samples += 1; continue }
+            if let r = line.range(of: "time="), let ms = Double(line[r.upperBound...].prefix { $0.isNumber || $0 == "." }) {
+                w.worst = max(w.worst, ms); w.samples += 1
+            }
+        }
+        return w
+    }
+
+    static func stalls(_ url: URL?, from a: Double, to b: Double) -> (count: Int, worst: Double) {
+        guard let url, let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .isoLatin1)
+        else { return (0, 0) }
+        var n = 0, worst = 0.0
+        for line in text.split(separator: "\n") where line.contains("frame held ") {
+            guard let h = line.range(of: "frame held "), let at = line.range(of: "shown at "),
+                  let ms = Double(line[h.upperBound...].prefix { $0.isNumber || $0 == "." }),
+                  let t = seconds(line[at.upperBound...]), t >= a, t <= b, ms < 10000 else { continue }
+            n += 1; worst = max(worst, ms)
+        }
+        return (n, worst)
+    }
+
+    static func report(marks: [Date], pings: [(String, URL)], gameLog: URL?) -> String {
+        let cal = Calendar.current
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        var lines = ["Glitch report, \(f.string(from: Date())) (each mark: the 15 s before it and 3 s after)"]
+        for m in marks {
+            let c = cal.dateComponents([.hour, .minute, .second, .nanosecond], from: m)
+            let t = Double(c.hour! * 3600 + c.minute! * 60 + c.second!) + Double(c.nanosecond!) / 1e9
+            let (a, b) = (t - 15, t + 3)
+            var parts: [String] = []
+            var w: [String: Window] = [:]
+            for (name, url) in pings {
+                let x = pingWindow(url, from: a, to: b)
+                w[name] = x
+                parts.append(String(format: "%@ worst %.0f ms, %d of %d lost", name, x.worst, x.lost, x.samples))
+            }
+            let st = stalls(gameLog, from: a, to: b)
+            parts.append(st.count > 0 ? String(format: "%d frame stalls, worst %.0f ms", st.count, st.worst) : "no frame stalls")
+            let router = w["router"] ?? Window(), net = w["internet"] ?? Window()
+            let verdict: String
+            if router.samples + net.samples == 0 { verdict = "No network data for this moment (was the game running?)" }
+            else if router.lost > 0 || router.worst > 80 { verdict = "Wi-Fi: the link to your router spiked or dropped" }
+            else if net.lost > 0 || net.worst > 150 { verdict = "Internet: the router was fine, the connection beyond it was not" }
+            else if st.worst >= 100 { verdict = "Frame stall: the game froze long enough for the server to correct you" }
+            else { verdict = "Nothing on this Mac: likely the session's host or the game's servers" }
+            lines.append("\(f.string(from: m))  \(verdict)\n    " + parts.joined(separator: "; "))
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+// ⌃⌥G marks a glitch from anywhere, the game in full screen included (a Carbon hot key needs no permission).
+var hotKeyAction: (() -> Void)?
+var hotKeyRef: EventHotKeyRef?
+@discardableResult
+func registerGlitchHotKey(_ action: @escaping () -> Void) -> OSStatus {
+    hotKeyAction = action
+    var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+    InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in hotKeyAction?(); return noErr }, 1, &spec, nil, nil)
+    let id = EventHotKeyID(signature: OSType(0x4E50_4743), id: 1)   // 'NPGC'
+    let status = RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0,
+                                     &hotKeyRef)
+    if status != noErr { NSLog("Neptune Control: ⌃⌥G is taken by another app (%d); use the menu's Mark a Glitch Now", status) }
+    return status
+}
+
 // MARK: - Settings
 
 final class Settings {
@@ -345,6 +524,9 @@ final class Overlay: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var control: ControlWindow?
     var last: Stats?
     var lastDate: Date?
+    let glitch = GlitchWatch()
+    var flashUntil = Date.distantPast
+    var flashText = ""
 
     func applicationDidFinishLaunching(_ note: Notification) {
         panel.level = .screenSaver
@@ -380,6 +562,13 @@ final class Overlay: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
         tick()
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let was = self.glitch.running
+            self.glitch.update(game: gameRunning())
+            if was != self.glitch.running { self.control?.refresh() }
+        }
+        registerGlitchHotKey { [weak self] in self?.markGlitch() }
         if !UserDefaults.standard.bool(forKey: "welcomed") {
             UserDefaults.standard.set(true, forKey: "welcomed")
             openControl()
@@ -396,6 +585,9 @@ final class Overlay: NSObject, NSApplicationDelegate, NSWindowDelegate {
         move.target = self
         move.state = settings.movable ? .on : .off
         menu.addItem(move)
+        let mark = NSMenuItem(title: "Mark a Glitch Now (⌃⌥G)", action: #selector(markGlitch), keyEquivalent: "")
+        mark.target = self
+        menu.addItem(mark)
         for c in Overlay.corners {
             let item = NSMenuItem(title: c, action: #selector(pickCorner(_:)), keyEquivalent: "")
             item.target = self
@@ -405,6 +597,14 @@ final class Overlay: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Neptune Control", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         status.menu = menu
+    }
+
+    @objc func markGlitch() {
+        let said = glitch.mark()
+        NSSound(named: glitch.running ? "Tink" : "Basso")?.play()
+        flashText = said
+        flashUntil = Date().addingTimeInterval(2.5)
+        render()
     }
 
     @objc func openControl() {
@@ -488,7 +688,7 @@ final class Overlay: NSObject, NSApplicationDelegate, NSWindowDelegate {
         big.stringValue = head
         timing.stringValue = String(format: "%.1f ms frame time", s.frametime) +
             (s.low1 > 0 ? String(format: "  ·  1%% low %.0f", s.low1) : "")
-        framegen.stringValue = s.framegen ? "Frame generation on" : "Frame generation off"
+        framegen.stringValue = Date() < flashUntil ? flashText : s.framegen ? "Frame generation on" : "Frame generation off"
         dlss.stringValue = s.render.isEmpty || s.render == "0×0" ? "DLSS not running" : "DLSS \(s.render) → \(s.output)"
         graph.needsDisplay = true
         fit()
@@ -540,6 +740,9 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
     var switches: [(Prefix, EnvSwitch, NSButton)] = []
     let gamesStack = NSStackView(), installStack = NSStackView()
     let gamesNote = NSTextField(wrappingLabelWithString: "")
+    let watch = NSButton(checkboxWithTitle: "Glitch watch: log network latency while a game runs", target: nil, action: nil)
+    let watchState = NSTextField(wrappingLabelWithString: "")
+    let lastReport = NSTextField(wrappingLabelWithString: "")
     let changed = NSTextField(wrappingLabelWithString: "")   // what the last switch did
     var wasRunning: Bool?
 
@@ -553,6 +756,7 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
         let tabs = NSTabView()
         tabs.addTabViewItem(tab("Box", boxTab()))
         tabs.addTabViewItem(tab("Performance", performanceTab()))
+        tabs.addTabViewItem(tab("Glitches", glitchTab()))
         tabs.addTabViewItem(tab("Install", installTab()))
         if let last = UserDefaults.standard.string(forKey: "tab") { tabs.selectTabViewItem(withIdentifier: last) }
         tabs.delegate = self
@@ -657,6 +861,27 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
         return root
     }
 
+    func glitchTab() -> NSView {
+        let root = column()
+        root.addArrangedSubview(header("Lag, rubber-banding, connection warnings"))
+        watch.target = self
+        watch.action = #selector(watchChanged)
+        root.addArrangedSubview(watch)
+        root.addArrangedSubview(note("While a game runs, this pings your router and the internet (1.1.1.1) five times a second. When something goes wrong in the game, press ⌃⌥G (Control-Option-G): a short sound confirms the mark. When the game quits, each mark gets a verdict from the 15 seconds before it: Wi-Fi, internet, a frame stall, or nothing on this Mac (then it is the session's host or the game's servers)."))
+        watchState.font = .systemFont(ofSize: 12, weight: .medium)
+        watchState.preferredMaxLayoutWidth = 460
+        root.addArrangedSubview(watchState)
+        root.addArrangedSubview(header("Last report"))
+        lastReport.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        lastReport.preferredMaxLayoutWidth = 460
+        root.addArrangedSubview(lastReport)
+        root.addArrangedSubview(button("Show all reports and logs") {
+            try? fm.createDirectory(at: GlitchWatch.dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(GlitchWatch.dir)
+        })
+        return root
+    }
+
     func installTab() -> NSView {
         let root = column()
         installStack.orientation = .vertical
@@ -723,6 +948,12 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
         scaleLabel.stringValue = settings.renderScale > 0 ? String(format: "%.0f%%", shown * 100) + res : "game's"
         refreshGames()
         refreshInstall()
+        let g = overlay.glitch
+        watch.state = g.enabled ? .on : .off
+        watchState.stringValue = !g.enabled ? "Off." : g.running ? "Recording: a game is running. ⌃⌥G marks a glitch."
+                                                             : "On: it starts with the next game."
+        watchState.textColor = g.running ? .systemGreen : .labelColor
+        lastReport.stringValue = g.lastReport.isEmpty ? "None yet." : g.lastReport
     }
 
     func refreshGames() {
@@ -794,6 +1025,11 @@ final class ControlWindow: NSObject, NSTabViewDelegate {
         installStack.addArrangedSubview(button("Check again") { [weak self] in self?.refresh() })
     }
 
+    @objc func watchChanged() {
+        overlay.glitch.enabled = watch.state == .on
+        overlay.glitch.update(game: gameRunning())
+        refresh()
+    }
     @objc func sizeChanged() { settings.scale = sizeSlider.doubleValue; overlay.applyLook(); refresh() }
     @objc func opacityChanged() { settings.opacity = opacitySlider.doubleValue; overlay.applyLook(); refresh() }
     @objc func lineChanged(_ b: NSButton) {
